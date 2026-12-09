@@ -12,10 +12,10 @@ starter/.venv/Scripts/python.exe eval/run_eval.py \
 
 ## 环境与基线
 
-- 第 1 次提交 `5010881`：初始化环境。CPython 3.12.16（uv 建的 venv），
+- 第 1 次提交：初始化环境。CPython 3.12.16（uv 建的 venv），
   fastapi 0.166.0 / uvicorn 0.56.0 / httpx 0.29.0 / pytest 9.2.0。
   `requirements.txt` 没有锁版本，交付环境是 fastapi 0.165.2，四个接口行为一致。
-- 第 2 次提交 `c960b1a`：未改动代码跑第一次评测，7.00 / 22.00（31.8%）。
+- 第 2 次提交：未改动代码跑第一次评测，7.00 / 22.00（31.8%）。
   `/api/health`：`kb_docs=36`、`kb_chunks=25`、`valid_sales_rows=17839`，
   与契约期望的 `35`、`412 量级`、`18168` 都不一致。
 - README 里的 `make setup / rebuild / run / test` 在这台机器上不可用：没有 `make`，
@@ -35,6 +35,16 @@ starter/.venv/Scripts/python.exe eval/run_eval.py \
 5. 不重写技术栈，在 starter 上改；`/api/chat`、planner、llm 那一半不在评测范围，本轮不动。
 6. 系统的「今天」固定 2026-09-01，不加任何「取当前时间」的兜底。
 7. 索引缓存不进仓库（`.cache/` 加入 `.gitignore`），否则换知识库后重建会失效。
+8. **尚未生效的文档只降权、不硬排除**。`retriever.py` 的 `_eligible` 只对「处在取代链上」的文档做生效时间硬过滤
+   （`doc_id in self._in_chain`），其余文档即使 `effective_from` 晚于 2026-09-01 也只乘 `FUTURE_PENALTY = 0.6`。
+   理由：契约 §0 只规定「今天固定为 2026-09-01」，没有要求检索层做时间过滤；而「什么时候恢复供应」这类问题的答案
+   确实写在尚未生效的文档里，硬排除会把它一起挡掉。
+   代价：这与「已废止文档硬排除」不对称——问「现在」的规定时，未生效文档仍可能进 top-k。
+   当前知识库里没有这种文档，本轮不触发；换一套知识库后若出现，需要重新拍板。
+9. **`store_id` / `product_id` 传空串时按「不过滤」处理**，等价于不传（`tools.py` 的 `if store_id:`）。
+   理由：契约只说这两个参数可选，没有定义空串语义；当成「没传」比当成「查不到」更符合常见 HTTP 客户端的行为
+   （很多前端会把未选中的下拉框序列化成空串）。
+   代价：`store_id=""` 返回的是全部门店的数，而不是 0。这两种语义都讲得通，选了前者并写在这里。
 
 ## 问题 1：中文问句和文档没有任何公共词
 
@@ -44,7 +54,7 @@ starter/.venv/Scripts/python.exe eval/run_eval.py \
 | 假设 | ①知识库根本没进索引 ②`chunk_document` 写坏了 ③中文没有分词。先排①：`kb_docs=36`、`kb_chunks=25`，索引存在；再排②：直接调 `chunk_document` 能切出 10 块，切块函数没问题 → 只剩③。 |
 | 验证 | `tokenize("外卖订单多久内可以退款")` 返回 `['外卖订单多久内可以退款']`，整句一个 token。与任意文档的 token 集合交集为空，`idf()` 对未登录词返回 0，而 `score_terms` 里 `if idf <= 0: continue` 直接跳过，于是所有片段分数为 0、top_k 全靠 `padded` 补位 —— 这解释了「每次排序都不一样」。 |
 | 根因 | `kbqa/tokenizer.py:20-22`（修复前）：`return normalise(text).split()`。`docfacts.vocab_coverage` 的注释写着「单个汉字在二元组索引里本来就不会出现」，下游早就假设是二元组。 |
-| 修复 | 第 3 次提交 `de519f7`。中文按二元组切（长度 1 的汉字单独成词），英文与数字保持整词；`TOKENIZER_VERSION` 升到 `tokenizer-3`。7/22 → 13/22（59.1%）。 |
+| 修复 | 第 3 次提交。中文按二元组切（长度 1 的汉字单独成词），英文与数字保持整词；`TOKENIZER_VERSION` 升到 `tokenizer-3`。7/22 → 13/22（59.1%）。 |
 | 回归测试 | `tests/test_tokenizer.py::test_chinese_is_segmented`、`::test_query_and_document_share_tokens`。改动前红：`AssertionError: 中文整句被当成一个词：['外卖订单多久内可以退款']`。 |
 
 ## 问题 2：每篇文档只剩最后一块
@@ -55,7 +65,7 @@ starter/.venv/Scripts/python.exe eval/run_eval.py \
 | 假设 | ①切块参数不合适 ②构建时被去重 ③缓存没刷新。 |
 | 验证 | 打开 `.cache/index.json`：`docs=32、chunks=32`，且 KB-001 的 `chunk_id` 是 `KB-001#10` —— 编号是 10，说明 chunker 切了 10 块，只留下最后一块。问题在构建阶段，不在 chunker。 |
 | 根因 | `kbqa/index.py:161`（修复前）：`{chunk.doc_id: chunk for chunk in chunk_documents(documents)}`，字典按 doc_id 覆盖。 |
-| 修复 | 第 4 次提交 `69322aa`，改成 `chunk_documents(documents)` 直接展开；`INDEX_VERSION` 升到 `bm25-4`。13/22 → 14/22（63.6%）。 |
+| 修复 | 第 4 次提交，改成 `chunk_documents(documents)` 直接展开；`INDEX_VERSION` 升到 `bm25-4`。13/22 → 14/22（63.6%）。 |
 | 回归测试 | `tests/test_index_chunks.py::test_index_keeps_every_chunk`（改动前红：`assert 32 > 32`）、`::test_chunk_ids_are_unique`。 |
 
 ## 问题 3：txt / html 从来没进过索引
@@ -66,7 +76,7 @@ starter/.venv/Scripts/python.exe eval/run_eval.py \
 | 假设 | ①编码解不开（KB-062 是旧 OA 导出的 GBK）②没有 YAML 头导致 doc_id 认不出来 ③后缀白名单没过。 |
 | 验证 | `load_knowledge_base` 只返回 32 篇，而目录里 `KB-*` 文件有 35 个，差的正好是 2 个 `.txt` + 1 个 `.html`。`decode_bytes` 有 gb18030 回退、doc_id 从文件名正则取，排除 ① ②。 |
 | 根因 | `kbqa/loader.py:13`（修复前）：`SUPPORTED_SUFFIXES = {".md", ".markdown"}`。 |
-| 修复 | 第 5 次提交 `cb75486`，加 `.txt/.html/.htm`；`fmt` 映射本来就有 txt/html 分支，解析逻辑没动。**单独提交不改变分数**，原因见问题 4。 |
+| 修复 | 第 5 次提交，加 `.txt/.html/.htm`；`fmt` 映射本来就有 txt/html 分支，解析逻辑没动。**单独提交不改变分数**，原因见问题 4。 |
 | 回归测试 | `tests/test_loader_formats.py::test_every_kb_file_is_loaded`、`::test_all_kb_formats_are_supported`。改动前红：`这些格式没有被 loader 接受：.html, .txt`。 |
 
 ## 问题 4：修完 loader，分数一动不动
@@ -77,7 +87,7 @@ starter/.venv/Scripts/python.exe eval/run_eval.py \
 | 假设 | ①进程没重启、还是旧代码 ②代码没生效 ③命中了旧索引缓存。 |
 | 验证 | 确认 PID 已换、`git log` 已有该提交；打印 `/api/health` 的 `index_key`，与改 loader 之前**完全一致**。读 `content_key` 的实现：只把 `INDEX_VERSION|CHUNKER_VERSION|TOKENIZER_VERSION` 三个字符串拼起来哈希，从不读知识库内容，所以换知识库、改解析规则都不会让键变化。 |
 | 根因 | `kbqa/index.py:23-27`（修复前）`content_key()` 不看内容；叠加 `.cache/index.json` 被提交进仓库、`.gitignore` 没忽略 `.cache/`。 |
-| 修复 | 第 6 次提交 `5fa06bc`：键里加入每个文件的相对路径与内容 sha256；同时把 `.cache/index.json` 移出版本控制、`starter/.gitignore` 加 `.cache/`。14/22 → 17/22（77.3%），`kb_chunks` 171 → 186，R03/R04/R05 转绿，检索 15/15 全绿。 |
+| 修复 | 第 6 次提交：键里加入每个文件的相对路径与内容 sha256；同时把 `.cache/index.json` 移出版本控制、`starter/.gitignore` 加 `.cache/`。14/22 → 17/22（77.3%），`kb_chunks` 171 → 186，R03/R04/R05 转绿，检索 15/15 全绿。 |
 | 回归测试 | `tests/test_index_cache.py::test_cache_key_follows_file_content`：同样的目录只改一个字节，两次 `content_key` 必须不同。改动前红（两次结果相同）。 |
 
 ## 问题 5：多行订单被当成重复行删掉
@@ -88,7 +98,7 @@ starter/.venv/Scripts/python.exe eval/run_eval.py \
 | 假设 | ①`DD-MM-YYYY` 日在前解析反了 ②去重键错了 ③脏外键把真订单删了。 |
 | 验证 | `1_unparseable_date` 只有 8 条，且 `25-07-2026` 能正确解析成 7 月 25 日，排除①；把去重键换成 KB-001 §3.6 的七个字段重算，重复数从 429 降到 100，少掉的 329 行正好等于 `18168-17839`，锁定②。 |
 | 根因 | `kbqa/cleaning.py:143-146`（修复前）：`if order_id in seen` / `seen.add(order_id)`。一张订单点两个商品共用 order_id，第二行就被判成重复行。 |
-| 修复 | 第 7 次提交 `3e06005`，改成七字段元组去重。重建后 `6_duplicate_row` 429 → 100、`kept_rows` 17839 → 18168、`kept_refund_rows` 37 → 82。17/22 → 19/22（86.4%，M03/M06 顺带转绿）。 |
+| 修复 | 第 7 次提交，改成七字段元组去重。重建后 `6_duplicate_row` 429 → 100、`kept_rows` 17839 → 18168、`kept_refund_rows` 37 → 82。17/22 → 19/22（86.4%，M03/M06 顺带转绿）。 |
 | 回归测试 | `tests/test_cleaning_rules.py::test_multi_line_order_is_kept`（改动前红：`多行订单被当成重复行删掉了`）、`::test_identical_rows_are_deduped`（一直绿，防止改过头）。 |
 
 ## 问题 6：指标口径与 KB-001 §4 不一致
@@ -99,7 +109,7 @@ starter/.venv/Scripts/python.exe eval/run_eval.py \
 | 假设 | ①退款要不要计入净营业额 ②订单数按明细行还是按单 ③销量要不要减退款行。 |
 | 验证 | 逐条比对 `query_metrics` 的 SQL 与 KB-001 §4，三处独立错误同时存在：`WHERE ... AND is_refund = 0` 把退款行排除了、`refund_amount` 那一列写死成 `0`、`orders` 用了 `COUNT(*)`。`daily_metrics` 反而对全量求和，两个接口自相矛盾，反证 summary 这边错了。 |
 | 根因 | `kbqa/tools.py:87-114`（修复前）`query_metrics`；`daily_metrics` 的订单数条件用 `is_refund=0`，而 §4 的「销售行」定义是 `amount > 0`。 |
-| 修复 | 第 8 次提交 `74119c9`：净营业额对全部行求和、退款金额按退款行汇总取绝对值、有效订单数 `COUNT(DISTINCT order_id) WHERE amount_cents > 0`、销量按销售行减退款行；daily 的订单数条件同步改成 `amount_cents > 0`。19/22 → 21/22（95.5%，指标 6/6）。 |
+| 修复 | 第 8 次提交：净营业额对全部行求和、退款金额按退款行汇总取绝对值、有效订单数 `COUNT(DISTINCT order_id) WHERE amount_cents > 0`、销量按销售行减退款行；daily 的订单数条件同步改成 `amount_cents > 0`。19/22 → 21/22（95.5%，指标 6/6）。 |
 | 回归测试 | `tests/test_metrics_kb001.py::test_summary_follows_kb001`（改动前红）、`::test_empty_range_returns_zero_and_null_aov`。前者的退款断言还挡住过一个符号错误：SQL 已经取绝对值、输出端又写了一次 `yuan(-refund_cents)`，退款金额变负数，被这条断言打红。 |
 
 ## 问题 7：health 的 kb_docs 数的是文件数
@@ -110,23 +120,39 @@ starter/.venv/Scripts/python.exe eval/run_eval.py \
 | 假设 | ①多索引了一份文档 ②把目录说明文件也数进去了。 |
 | 验证 | `knowledge_base/` 下共 36 个文件，其中 `README.md` 没有 KB 编号、`load_knowledge_base` 明确跳过；契约 §1 也写明「不数没有编号的目录说明文件」。 |
 | 根因 | `kbqa/service.py:70`（修复前）：`sum(1 for path in kb_dir.rglob("*") if path.is_file())`，数文件个数，和索引内容无关。 |
-| 修复 | 第 9 次提交 `d5be6da`，改成 `len(self.index.docs_meta)`。最终 `/api/health`：`kb_docs=35`、`kb_chunks=186`、`valid_sales_rows=18168`。21/22 → 22/22（100%）。 |
+| 修复 | 第 9 次提交，改成 `len(self.index.docs_meta)`。最终 `/api/health`：`kb_docs=35`、`kb_chunks=186`、`valid_sales_rows=18168`。21/22 → 22/22（100%）。 |
 | 回归测试 | `tests/test_health_counts.py::test_health_counts_indexed_documents`（改动前红：`assert 36 == 35`）。 |
 
 ## 修复轨迹
 
-| 步骤 | 第几次提交 | commit | 分数 | kb_chunks |
-|---|---|---|---|---|
-| 基线 | 第 2 次 | `c960b1a` | 7.00 / 22.00（31.8%） | 25 |
-| 分词 | 第 3 次 | `de519f7` | 13.00（59.1%） | 32 |
-| 索引保留每一块 | 第 4 次 | `69322aa` | 14.00（63.6%） | 171 |
-| loader 支持 txt/html | 第 5 次 | `cb75486` | 14.00（63.6%，被缓存挡住） | 171 |
-| 缓存键含内容 | 第 6 次 | `5fa06bc` | 17.00（77.3%） | 186 |
-| 清洗去重 | 第 7 次 | `3e06005` | 19.00（86.4%） | 186 |
-| 指标口径 | 第 8 次 | `74119c9` | 21.00（95.5%） | 186 |
-| health | 第 9 次 | `d5be6da` | 22.00 / 22.00（100%） | 186 |
+| 步骤 | 第几次提交 | 分数 | kb_chunks |
+|---|---|---|---|
+| 基线 | 第 2 次 | 7.00 / 22.00（31.8%） | 25 |
+| 分词 | 第 3 次 | 13.00（59.1%） | 32 |
+| 索引保留每一块 | 第 4 次 | 14.00（63.6%） | 171 |
+| loader 支持 txt/html | 第 5 次 | 14.00（63.6%，被缓存挡住） | 171 |
+| 缓存键含内容 | 第 6 次 | 17.00（77.3%） | 186 |
+| 清洗去重 | 第 7 次 | 19.00（86.4%） | 186 |
+| 指标口径 | 第 8 次 | 21.00（95.5%） | 186 |
+| health | 第 9 次 | 22.00 / 22.00（100%） | 186 |
 
 最终分类：指标 6/6、检索 15/15、健康检查 1/1；`pytest tests -q` 31 passed。
+
+## 已知限制
+
+第一轮交付时仍然存在、但**不影响公开评测得分**的问题，如实记录如下。
+
+### `top_k` 大于可用片段数时会少给（契约 §4 偏差）
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 索引共 186 个片段，但 `POST /api/retrieve {"top_k": 186}` 只返回 167 条；`168 ≤ top_k ≤ 186` 全部卡在 167。`top_k ≤ 167` 时条数、字段、排序都正确。 |
+| 根因 | 两处口径不一致：① `retriever.py` 的补齐逻辑只从元数据过滤后的 `allowed` 池里取，而 `allowed` 已经排除了 3 篇已废止文档（KB-002 / KB-010 / KB-012，共 19 个片段）；② `service.py` 的 `wanted = max(1, min(int(top_k or 5), len(self.index.chunks) or 1))` 用的是**索引总片段数**做封顶，凑不满时也没有再放宽。 |
+| 与契约的关系 | 契约 §4 写的是「恰好 `top_k` 条；只有当索引里的片段总数不足 `top_k` 时才允许更少」。索引总数是 186，所以 `top_k` 落在 168~186 之间时属于**违反契约**。 |
+| 影响面 | 公开题全部用 `top_k=5`，本轮不触发。`eval/run_eval.py` 的 `results_count` 检查一旦用到更大的 `top_k` 就会判红。 |
+| 计划 | 第二轮前修：把补齐的候选池从 `allowed` 扩到「`allowed` 用尽后，再从被过滤掉的片段里按分数补」，或把封顶口径统一成 `len(allowed)` 并明确按「总数不足」处理。前者更贴合契约字面。 |
+
+其余在自查中发现、同样不影响本轮得分的问题（别名扩写在查询侧与文档侧不对称、`amount = 0` 的行销量算反、换 `data/` 后清洗表不自愈、后继文档缺 `effective_from` 时废止文档不排除等）不在本轮范围内，计划在第二轮处理。
 
 ## AI 用法
 
