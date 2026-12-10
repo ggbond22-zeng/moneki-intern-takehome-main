@@ -189,3 +189,17 @@ starter/.venv/Scripts/python.exe eval/run_eval.py \
 | 影响面 | 第一份数据里没有 0 元行（`SELECT COUNT(*) FROM sales WHERE amount IN ('0','0.00','¥0.00')` 为 0），所以公开题仍 22.00 / 22.00，`valid_sales_rows` 仍是 18168。这条修复只对「有 0 元行」的数据生效。 |
 | 回归测试 | `tests/test_zero_amount.py::test_zero_amount_is_dropped_in_cleaning`（改动前红：`assert 4 == 1`）、`::test_zero_amount_does_not_count_as_row_order_or_qty`（改动前红：`assert 6 == 3`）。用例自己造库，不依赖 `data/`，换数据后依然成立。 |
 
+## 问题 9：文件名 KB-074、文件头写着 doc_id: KB-047
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 知识库里有一份通知，文件名以 `KB-074` 开头，文件头里却写着 `doc_id: KB-047`。检索命中它时，接口返回的 `doc_id` 是 `KB-047`。 |
+| 假设 | ①`load_document` 优先信 YAML 头 ②文件名正则没匹配上，走了「用头里的编号补」那条路 ③`docs_meta` / `chunk_id` 另存了一份 id。先排②：`_DOC_ID.match("KB-074_门店空调检修通知.md")` 能匹配（问题出在它排在头后面）；③只是①的传递结果——`chunk_id` 与 `docs_meta` 都是拿 `document.doc_id` 拼的，源头错，下游全错。 |
+| 验证（怎么构造用例复现） | 造一个临时知识库目录：<br>① `notices/KB-047_会员积分调整通知.md`，头里 `doc_id: KB-047`，生效 2026-06-01；<br>② `notices/KB-074_门店空调检修通知.md`，头里也写 `doc_id: KB-047`（模拟「复制上一份通知改正文、忘改文件头」），生效 2026-07-10；<br>③ 根目录 `README.md`，带一段 `doc_id: KB-999 / title: 目录说明` 的头。<br>修复前实测：`load_document(KB-074 那份).doc_id == "KB-047"`；`load_knowledge_base` 只返回 1 篇（`{'KB-047'}`），第二篇被当成「doc_id 重复」**直接跳过**——这比返回错编号更严重：这份通知根本没进索引，检索永远命中不了；`load_document(README.md)` 还返回了一个 `doc_id='KB-999'` 的 Document，与契约 §0、目录说明「本文件不编号、不列入文档清单」冲突。 |
+| 根因 | `kbqa/loader.py:239-242`（修复前）：`doc_id = str(meta.get("doc_id") or (match.group(1) if match else "")).strip()`。两处方向都反了——YAML 头优先于文件名；文件名没有编号时，反而用头里的编号「补」出一个 doc_id。契约 §0 写的是「`doc_id` 指知识库**文件名开头**的编号」，目录说明第二节第 1 条又写明「编号由运营部统一分配，分配之后不改动、不复用」：编号是归档时定的，可信；文件头是人手写的，复制模板时最容易忘改。 |
+| 修复 | 第 14 次提交：`doc_id` 只认文件名开头的编号（`_DOC_ID` 加 `re.I`、结果统一 `upper()`）；文件名里没有编号直接返回 `None`，不管头里写什么；头里的编号与文件名不一致时保留文件名、只追加一条告警（`kb_warnings` 里能看到）；`INDEX_VERSION` 升到 `bm25-5`，因为解析语义变了，旧缓存必须失效。 |
+| 影响面 | 现有知识库里 35 份文档的文件头与文件名全部一致，所以重建后仍是 `kb_docs=35`、`kb_chunks=186`，公开题 22.00 / 22.00 不变，`kb_warnings` 里也没有新增告警。这条修复只对「头与文件名打架」的文件生效。 |
+| 回归测试 | `tests/test_doc_id_from_filename.py` 四条：`::test_doc_id_comes_from_filename_not_front_matter`（改前红：`assert 'KB-047' == 'KB-074'`）、`::test_mismatched_file_is_not_deduped_away`（改前红：`assert {'KB-047'} == {'KB-047', 'KB-074'}`）、`::test_file_without_number_is_not_a_document`（改前红：README 被当成 KB-999）、`::test_retrieval_returns_filename_id`。 |
+| 踩到的坑 | 后两条用例单独跑全绿、放进 `pytest tests` 全量跑却红了一条：`conftest.py` 为了跑得快，把 `Retriever.search` 整个类方法换成了固定返回，我的用例直接调它就会测到替身上。改成不调检索、直接断言 `chunk_id` 与 `Hit.as_result()` 的 `doc_id`（响应里的 doc_id 本来就来自 `chunk.doc_id`）。教训：**「单跑绿」不等于「全量绿」，测试替身会污染同一进程里的其他用例。** |
+
+

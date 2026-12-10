@@ -13,7 +13,8 @@ from typing import Optional
 SUPPORTED_SUFFIXES = {".md", ".markdown", ".txt", ".html", ".htm"}
 
 #: 文件名开头的编号就是 doc_id，与文件格式无关（契约 §0）。
-_DOC_ID = re.compile(r"^(KB-\d+)")
+#: 大小写不敏感：`kb-074_通知.md` 这种写法也应该认成 KB-074。
+_DOC_ID = re.compile(r"^(KB-\d+)", re.I)
 _FRONT_MATTER = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.S)
 _STORE_CODE = re.compile(r"\bS\d{2}\b")
 
@@ -236,10 +237,19 @@ def load_document(path: Path) -> Optional[Document]:
         text = parser.text()
         meta = {"title": html_title.split("-")[0].strip() or html_title}
 
+    # 契约 §0：doc_id 指知识库文件名开头的编号，与文件格式、与文件头写什么无关。
+    # 文件头的 doc_id 是人手维护的，复制模板时最容易忘改；文件名是归档时定的，可信。
+    # 没有编号的文件（目录说明之类）不是知识库文档，头里写了编号也不算。
     match = _DOC_ID.match(path.name)
-    doc_id = str(meta.get("doc_id") or (match.group(1) if match else "")).strip()
+    doc_id = match.group(1).upper() if match else ""
     if not doc_id:
         return None
+    declared_doc_id = str(meta.get("doc_id") or "").strip().upper()
+    if declared_doc_id and declared_doc_id != doc_id:
+        warnings.append(
+            "%s：文件头写的是 doc_id: %s，与文件名开头的编号 %s 不一致，按契约 §0 以文件名为准"
+            % (path.name, declared_doc_id, doc_id)
+        )
 
     declared = meta.get("stores")
     stores = declared or _sorted_unique(_STORE_CODE.findall(text))

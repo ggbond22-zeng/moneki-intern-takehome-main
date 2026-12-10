@@ -15,7 +15,8 @@ from .chunker import CHUNKER_VERSION, Chunk, chunk_documents
 from .loader import Document, load_knowledge_base
 from .tokenizer import TOKENIZER_VERSION, tokenize
 
-INDEX_VERSION = "bm25-4"
+#: 解析规则改了也要让缓存失效：bm25-5 起 doc_id 以文件名为准（loader 的语义变了）。
+INDEX_VERSION = "bm25-5"
 K1 = 1.5
 B = 0.75
 
