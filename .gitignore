@@ -4,5 +4,4 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .workbuddy/
-LEARNING.md
 修改记录.md

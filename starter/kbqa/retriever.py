@@ -10,6 +10,7 @@ from typing import Optional
 from .entities import wants_historical
 from .index import BM25Index, load_index
 from .sanitize import sanitize
+from .timeparse import parse_time
 from .tokenizer import content_tokens, tokenize
 
 ALIAS_WEIGHT = 0.6
@@ -20,6 +21,8 @@ FUTURE_PENALTY = 0.6
 STORE_HINT_BOOST = 1.15
 #: 问某个时间窗里“出了什么事”时，正好在这个窗里生效的文档最可能是答案。
 WINDOW_BOOST = 1.8
+#: 问的是过去某段时间的规定：当时在生效、现在已废止的那一版才是答案，给它加权。
+PAST_VERSION_BOOST = 1.5
 #: 文档级先验：一篇文档整体命中得好，它的其它片段也更可能是答案所在。
 #: 英文邮件里“赔了多少钱”的那一段本身不含任何中文查询词，靠的就是这一项。
 DOC_PRIOR = 0.35
@@ -184,12 +187,26 @@ class Retriever:
             expansions.extend(variants)
         return merged, expansions
 
-    def _history_factor(self, doc_id: str, historical: Optional[bool]) -> float:
-        """问旧口径时，已废止的那一版才是答案，给它加权。"""
-        if not historical:
-            return 1.0
+    def _history_factor(
+        self, doc_id: str, historical: Optional[bool], as_of: Optional[date] = None
+    ) -> float:
+        """问旧口径时，已废止的那一版才是答案，给它加权。
+
+        两种问法要分开处理：
+        - 只说「以前/旧口径」没给日期：整体解除过滤（`historical`），已废止的加权；
+        - 点了具体时间：「当时在生效、现在已废止」的那一版加权，其余保持中性
+          （还没生效的文档由 `_multiplier` 里的 `FUTURE_PENALTY` 压下去）。
+        """
         meta = self.index.docs_meta.get(doc_id, {})
-        return 1.6 if meta.get("superseded_by") else 0.8
+        if historical:
+            return 1.6 if meta.get("superseded_by") else 0.8
+        if as_of and as_of < self.today and meta.get("superseded_by"):
+            starts = meta.get("effective_from")
+            ends = self._effective_to.get(doc_id)
+            day = as_of.isoformat()
+            if (not starts or starts <= day) and (not ends or day < ends):
+                return PAST_VERSION_BOOST
+        return 1.0
 
     def _store_concepts(self, query: str) -> list[str]:
         import re
@@ -200,6 +217,18 @@ class Retriever:
             if canonical:
                 found.append(canonical)
         return found
+
+    def _as_of_from_query(self, query: str) -> date:
+        """问句里点名了过去的某段时间，就按「那段时间的最后一天」判断哪一版有效。
+
+        KB 目录说明第二节第 4 条：制度换版不删旧版，要查「当时有效」的规定，看各版本的生效日期。
+        `/api/retrieve` 没有规划器，问句里的时间只能在这里认；没点时间、或点的是未来，
+        仍然按契约 §0 的「今天」算。
+        """
+        spec = parse_time(query, self.today)
+        if spec.windows and spec.as_of and spec.as_of < self.today:
+            return spec.as_of
+        return self.today
 
     def _hit(self, position: int, score: float, filtered: list[dict], padded: bool = False) -> Hit:
         chunk = self.index.chunks[position]
@@ -237,7 +266,7 @@ class Retriever:
         numeric: bool = False,
         historical: Optional[bool] = None,
     ) -> SearchResult:
-        as_of = as_of or self.today
+        as_of = as_of or self._as_of_from_query(query)
         if historical is None:
             # `/api/retrieve` 没有规划器，问句里的“旧口径/以前”只能在这里认。
             historical = wants_historical(query)
@@ -269,7 +298,7 @@ class Retriever:
                 (
                     total
                     * self._multiplier(doc_id, as_of, store_id, year, window, numeric)
-                    * self._history_factor(doc_id, historical),
+                    * self._history_factor(doc_id, historical, as_of),
                     position,
                 ),
             )

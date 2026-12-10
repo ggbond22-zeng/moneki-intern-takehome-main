@@ -202,4 +202,17 @@ starter/.venv/Scripts/python.exe eval/run_eval.py \
 | 回归测试 | `tests/test_doc_id_from_filename.py` 四条：`::test_doc_id_comes_from_filename_not_front_matter`（改前红：`assert 'KB-047' == 'KB-074'`）、`::test_mismatched_file_is_not_deduped_away`（改前红：`assert {'KB-047'} == {'KB-047', 'KB-074'}`）、`::test_file_without_number_is_not_a_document`（改前红：README 被当成 KB-999）、`::test_retrieval_returns_filename_id`。 |
 | 踩到的坑 | 后两条用例单独跑全绿、放进 `pytest tests` 全量跑却红了一条：`conftest.py` 为了跑得快，把 `Retriever.search` 整个类方法换成了固定返回，我的用例直接调它就会测到替身上。改成不调检索、直接断言 `chunk_id` 与 `Hit.as_result()` 的 `doc_id`（响应里的 doc_id 本来就来自 `chunk.doc_id`）。教训：**「单跑绿」不等于「全量绿」，测试替身会污染同一进程里的其他用例。** |
 
+## 问题 10：问过去某个时间的规定，返回的不是当时有效的那一版
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 三个例子：①「2026年5月的时候外卖订单的退款期限是多久」前 5 条里应有 KB-012；②「2026年6月的时候充500送多少」应有 KB-010；③若退款政策再出一版、KB-013 改为已废止，「今年7月的时候外卖订单多久内可以退款」应有 KB-013。三句命中率都是 0：当时生效的那一版一条都没进前 5。 |
+| 假设 | ①`parse_time` 认不出「X 年 X 月的时候」这种写法 ②时间算出来了，但检索这一层没用它 ③`_eligible` 的版本链过滤把已废止文档硬排除了（这个方向是对的，问题在于判断「按哪天算废止」）。 |
+| 验证（怎么构造用例复现） | 先排①：`parse_time` 对三句分别给出 `as_of = 2026-05-31 / 2026-06-30 / 2026-07-31`，`labels` 都是「X 月」——时间解析没问题，问题在后两环。再顺着调用链看：`/api/retrieve` → `Service.retrieve` → `Retriever.search(query, top_k=wanted)`，**没有传 `as_of`**；`search` 里第一行是 `as_of = as_of or self.today`，所以永远按 2026-09-01 判生效；`_eligible` 里 `ends = 2026-06-15 <= 2026-09-01`，KB-012 被当成「自 2026-06-15 起已被 KB-013 取代」直接排除。对照 `/api/chat` 那条链：`Planner` 早在 `plan.as_of = spec.as_of` 里就把这个值算好了，answerer 也把它传给了检索——**只有纯检索接口漏了这一环**。<br>再构造数据：`starter/tests/test_historical_retrieval.py` 现造一个 9 篇文档的知识库，里面放两对版本链（退款 v1 2025-10-01→v2 2026-06-15；储值 v1 2026-01-01→v2 2026-07-01）加 5 篇干扰文档（门店档案、FAQ、周报、排班制度），另有一组 fixture 额外加退款 v3（2026-08-01 生效、v2 改已废止），复现「再出一版」那个场景。<br>修复前实测：5 月那句返回 `['KB-102', 'KB-102', 'KB-122', 'KB-123', 'KB-111']`，6 月那句返回 `['KB-111', 'KB-102', 'KB-111', 'KB-120', 'KB-121']` —— 该出现的旧版全被过滤掉了，现行版和干扰文档在占位。 |
+| 根因 | `kbqa/retriever.py:240`（修复前）：`as_of = as_of or self.today`。检索层从不自己判断「这句话问的是哪天」，全靠调用方传；`/api/retrieve` 这一路没有规划器，于是永远按「今天」算。这是典型的「同一份业务判断，两个入口各写一遍，其中一个漏了」。 |
+| 修复 | 第 15 次提交：`Retriever._as_of_from_query()`——问句里有明确时间窗且早于今天时，用 `parse_time` 给出的 `as_of`（该窗口最后一天）；没有时间或指向未来，仍按今天。同时给「当时在生效、现在已废止」的那一版加 `PAST_VERSION_BOOST = 1.5`，让它在文档更多的知识库里也不容易掉出前 5；还没生效的文档由既有的 `FUTURE_PENALTY` 压下去，不重复惩罚。 |
+| 影响面 | 公开题 22.00 / 22.00 不变（R07「今年 618」的 as_of 落在 2026-06-18，KB-023 恰好当天生效；其余检索题没有过去时间窗）。真实知识库复核：「2026年5月……」→ `KB-012` 第 1（36.3），「2026年6月……」→ `KB-010` 第 2（9.9），不带时间的「外卖订单多久内可以退款」→ 仍是 `KB-013` 第 1。 |
+| 回归测试 | `tests/test_historical_retrieval.py` 五条，改动前 3 红 2 绿：红的是 `::test_may_query_returns_the_version_in_force_then`、`::test_june_topup_query_returns_the_version_in_force_then`、`::test_after_new_version_july_query_returns_the_superseded_one`；一直绿的两条是 `::test_query_without_time_still_returns_current_version`、`::test_after_new_version_no_time_query_returns_the_new_one`，用来防止改过头（把已废止的都放进来）。 |
+
+
 
