@@ -22,6 +22,7 @@ _CURRENCY = str.maketrans("", "", "¥￥ \t　")
 REMOVAL_REASONS = (
     "1_unparseable_date",
     "2_empty_amount",
+    "2b_zero_amount",
     "3_qty_le_zero",
     "4_store_not_in_stores",
     "5_product_not_in_products",
@@ -124,6 +125,12 @@ def clean_rows(
             report.removed["2_empty_amount"] += 1
             if status == "bad":
                 report.note_unparseable_amount += 1
+            continue
+        # KB-001 §4 只定义了两类行：销售行（amount > 0）与退款行（amount < 0）。
+        # 金额解析得出来但等于 0 的行，哪一类都不是，契约 §1 的 valid_sales_rows
+        # 又只数这两类，所以这里直接剔除。0.00 / ¥0.00 / 0 三种写法都会落到这里。
+        if cents == 0:
+            report.removed["2b_zero_amount"] += 1
             continue
         qty = parse_qty(row["qty"])
         if qty is None or qty <= 0:

@@ -70,7 +70,11 @@ class DataTools:
         return json.loads(row[0]) if row else {}
 
     def valid_sales_rows(self) -> int:
-        return int(self.conn.execute("SELECT COUNT(*) FROM sales_clean").fetchone()[0])
+        # 契约 §1：销售行 + 退款行。金额为 0 的行两类都不算（KB-001 §4），
+        # 清洗阶段已经剔除，这里再兜一次，避免旧 clean.db 残留把数字带歪。
+        return int(
+            self.conn.execute("SELECT COUNT(*) FROM sales_clean WHERE amount_cents <> 0").fetchone()[0]
+        )
 
     def stores(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute("SELECT * FROM stores ORDER BY store_id")]
@@ -89,6 +93,7 @@ class DataTools:
 
         退款行的金额本身是负数，所以净营业额直接对全部行求和；
         有效订单数只数销售行（amount > 0）里的不同 order_id，多行订单算 1 单。
+        金额为 0 的行不属于任何一类（KB-001 §4），销量也不该给它派正负号。
         """
         where, params = self._where(start, end, store_id, product_id)
         row = self.conn.execute(
@@ -96,7 +101,8 @@ class DataTools:
             SELECT COALESCE(SUM(amount_cents), 0),
                    COALESCE(-SUM(CASE WHEN amount_cents < 0 THEN amount_cents ELSE 0 END), 0),
                    COUNT(DISTINCT CASE WHEN amount_cents > 0 THEN order_id END),
-                   COALESCE(SUM(CASE WHEN amount_cents > 0 THEN qty ELSE -qty END), 0)
+                   COALESCE(SUM(CASE WHEN amount_cents > 0 THEN qty
+                                     WHEN amount_cents < 0 THEN -qty ELSE 0 END), 0)
             FROM sales_clean WHERE %s
             """
             % where,
